@@ -68,3 +68,28 @@ export function selectionKey(item) {
 export function hasPressMoved(startX, startY, currentX, currentY, threshold = 10) {
   return Math.hypot(Number(currentX) - Number(startX), Number(currentY) - Number(startY)) > threshold;
 }
+
+export function utf8ByteLength(text) {
+  return new TextEncoder().encode(String(text || '')).length;
+}
+
+export function formatExpiryLabel(expiresAt, nowMs = Date.now()) {
+  if (!expiresAt) return '永久';
+  const targetMs = new Date(expiresAt).getTime();
+  if (!Number.isFinite(targetMs)) return '未知';
+  const diffMs = targetMs - nowMs;
+  if (diffMs <= 0) return '已过期';
+  const hours = Math.ceil(diffMs / (60 * 60 * 1000));
+  if (hours < 24) return `剩 ${hours} 小时`;
+  const days = Math.ceil(diffMs / (24 * 60 * 60 * 1000));
+  return `剩 ${days} 天`;
+}
+
+export function defaultDraftFileName(title) {
+  const cleaned = String(title || '')
+    .replace(/[/\\<>:"|?*\x00-\x1f\x7f]/g, ' ')
+    .trim()
+    .replace(/^\.+|\.+$/g, '');
+  const base = cleaned || '草稿';
+  return /\.[A-Za-z0-9]{1,16}$/.test(base) ? base : `${base}.txt`;
+}

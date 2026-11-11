@@ -5,6 +5,7 @@ import { confirmDialog, copyText, errorView, loadingView, openActionSheet, openO
 import { toEntries, uploadEntries } from '../features/upload.js';
 import { mountDragAndDrop } from '../features/dnd.js';
 import { mountImageViewer } from '../features/image-viewer.js';
+import { openDraftsCenter } from '../features/drafts.js';
 
 const TEXT_EXTENSIONS = new Set(['txt', 'md', 'json', 'js', 'ts', 'css', 'html', 'xml', 'yml', 'yaml', 'conf', 'ini', 'sh', 'bat', 'log', 'csv', 'env']);
 const IMAGE_EXTENSIONS = new Set(['png', 'jpg', 'jpeg', 'gif', 'bmp', 'webp', 'svg', 'ico']);
@@ -32,7 +33,10 @@ export function mountDrive(root, folderId, navigate, route = {}) {
     <div class="top-bar ${currentFolderId ? '' : 'no-back'}" data-normal-bar>
       ${currentFolderId ? `<button type="button" class="icon-button" data-back aria-label="返回上级">${icon('back')}</button>` : ''}
       <div><h1 data-title>${currentFolderId ? '文件夹' : '我的文件'}</h1><div class="top-bar-subtitle" data-summary>正在加载</div></div>
-      <button type="button" class="icon-button" data-search-toggle aria-label="搜索">${icon('search')}</button>
+      <div class="top-bar-actions">
+        <button type="button" class="icon-button" data-drafts aria-label="临时草稿" title="临时草稿">${icon('note')}</button>
+        <button type="button" class="icon-button" data-search-toggle aria-label="搜索">${icon('search')}</button>
+      </div>
     </div>
     <div class="top-bar selection-bar hidden" data-selection-bar>
       <button type="button" class="icon-button" data-selection-cancel aria-label="取消选择">${icon('close')}</button>
@@ -608,8 +612,12 @@ export function mountDrive(root, folderId, navigate, route = {}) {
   createButton.addEventListener('click', () => openActionSheet('添加内容', [
     { label: '上传文件', icon: 'upload', run: () => fileInput.click() },
     { label: '新建文件夹', icon: 'folder', run: createFolder },
+    { label: '新建草稿', icon: 'edit', run: () => openDraftsCenter({ folderId: currentFolderId, mode: 'new', onSavedToDrive: () => load() }) },
   ]));
   fileInput.addEventListener('change', () => handleFiles(toEntries(Array.from(fileInput.files || []))));
+  root.querySelector('[data-drafts]').addEventListener('click', () => {
+    openDraftsCenter({ folderId: currentFolderId, mode: 'list', onSavedToDrive: () => load() });
+  });
   root.querySelector('[data-search-toggle]').addEventListener('click', () => {
     searchPanel.classList.toggle('hidden');
     if (!searchPanel.classList.contains('hidden')) searchInput.focus();

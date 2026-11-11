@@ -7,6 +7,7 @@
 - 邮箱验证码 + 邀请码注册、登录、密码重置和 JWT 鉴权
 - 文件夹创建、重命名、移动、递归删除和层级防环
 - 文件与文件夹拖拽上传（保留目录结构）、SHA-256 秒传、下载、预览、搜索和批量操作
+- 跨设备多草稿：SQLite 直存纯文本、自动保存、版本冲突保护、可选有效期与一键转存为网盘文件
 - 文件/文件夹分享：免登录访问链接、1/7/30 天或永久有效期、可选提取码、访问次数统计与删除
 - SHA-256 内容寻址与物理去重，同一内容只保留一份物理副本
 - 用户权限隔离、配额、磁盘低水位、上传并发限制和分级限流
@@ -20,7 +21,7 @@
 
 持久化目录应放在可靠的本地块存储或本机文件系统上，不要直接放在无法保证 SQLite 文件锁、原子重命名和目录同步语义的网络文件系统上。
 
-这是 SHA-256 基线版本，不提供旧 MD5 数据库、API 或物理路径迁移。启动时会自动把 v1～v5 数据库逐步升级到当前 v6（补充回收站、分享链接、邀请码与 OAuth 授权码结构），重复启动安全；结构不匹配或版本未知的数据库会被拒绝。全新部署应使用空的 `data/` 和 `uploads/`。
+这是 SHA-256 基线版本，不提供旧 MD5 数据库、API 或物理路径迁移。启动时会自动把 v1～v6 数据库逐步升级到当前 v7（补充回收站、分享链接、邀请码、OAuth 授权码与多草稿结构），重复启动安全；结构不匹配或版本未知的数据库会被拒绝。全新部署应使用空的 `data/` 和 `uploads/`。
 
 ## 快速开始
 
@@ -68,6 +69,8 @@ npm start
 | `MAX_FOLDER_DEPTH` | 最大文件夹深度 | `128` |
 | `THUMBNAIL_CONCURRENCY` | 缩略图生成并发数 | `2` |
 | `TRASH_RETENTION_DAYS` | 回收站保留天数 | `7` |
+| `MAX_DRAFT_BYTES` | 单条草稿字节上限 | `262144` |
+| `MAX_DRAFTS_PER_USER` | 每用户有效草稿数量上限 | `50` |
 | `AUTH_RATE_LIMIT` / `AUTH_RATE_WINDOW_MS` | 登录与注册接口限流（次数 / 窗口毫秒） | `10` / `60000` |
 | `SHARE_RATE_LIMIT` / `SHARE_RATE_WINDOW_MS` | 分享访客端点限流（独立计数桶） | `300` / `60000` |
 
@@ -186,6 +189,12 @@ uploads/<sha256前2位>/<sha256第3-4位>/<完整sha256>
 | PUT | `/drive/file/:id` | 重命名文件 |
 | DELETE | `/drive/file/:id` | 删除文件引用 |
 | POST | `/drive/move` | 移动文件或文件夹 |
+| GET | `/drive/drafts` | 获取有效草稿列表（摘要与元信息） |
+| POST | `/drive/drafts` | 创建草稿 |
+| GET | `/drive/drafts/:id` | 获取草稿详情 |
+| PUT | `/drive/drafts/:id` | 更新草稿（支持 `expectedVersion` 乐观锁） |
+| DELETE | `/drive/drafts/:id` | 永久删除草稿 |
+| POST | `/drive/drafts/:id/save-to-drive` | 将草稿保存为网盘正式文件 |
 | POST | `/drive/share` | 创建文件或文件夹分享 |
 | GET | `/drive/shares` | 我的分享列表 |
 | POST | `/drive/share/:id/reset` | 重置分享链接（旧链接立即失效） |

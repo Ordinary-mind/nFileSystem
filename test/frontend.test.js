@@ -25,7 +25,16 @@ test('移动端路由解析保持稳定', async () => {
 });
 
 test('前端格式化与 HTML 转义正确', async () => {
-  const { escapeHtml, formatSize, getExtension, hasPressMoved, selectionKey } = await loadUtils();
+  const {
+    defaultDraftFileName,
+    escapeHtml,
+    formatExpiryLabel,
+    formatSize,
+    getExtension,
+    hasPressMoved,
+    selectionKey,
+    utf8ByteLength,
+  } = await loadUtils();
   assert.equal(escapeHtml('<img src=x onerror=1>'), '&lt;img src=x onerror=1&gt;');
   assert.equal(formatSize(1536), '1.5 KB');
   assert.equal(getExtension('photo.final.jpg'), 'jpg');
@@ -33,6 +42,13 @@ test('前端格式化与 HTML 转义正确', async () => {
   assert.notEqual(selectionKey({ type: 'file', id: 7 }), selectionKey({ type: 'folder', id: 7 }));
   assert.equal(hasPressMoved(10, 10, 15, 15), false);
   assert.equal(hasPressMoved(10, 10, 21, 10), true);
+  assert.equal(utf8ByteLength('你好a'), 7);
+  assert.equal(defaultDraftFileName(''), '草稿.txt');
+  assert.equal(defaultDraftFileName('会议记录'), '会议记录.txt');
+  assert.equal(defaultDraftFileName('readme.md'), 'readme.md');
+  assert.equal(formatExpiryLabel(null, 1000), '永久');
+  assert.equal(formatExpiryLabel(new Date(1000 + 3600 * 1000).toISOString(), 1000), '剩 1 小时');
+  assert.equal(formatExpiryLabel(new Date(1000 + 3 * 24 * 3600 * 1000).toISOString(), 1000), '剩 3 天');
 });
 
 test('认证页面提供邮箱验证码和密码管理入口', () => {
@@ -245,4 +261,21 @@ test('分享功能前后端接线完整且公开端点有限流', () => {
   assert.match(profileSource, /data-invite-manager/);
   assert.match(profileSource, /\/drive\/invite-codes/);
   assert.match(shareViewSource, /\/share\/\$\{encodedToken\}\/verify/);
+});
+
+test('跨设备多草稿功能前后端接线完整', () => {
+  const appSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'app.js'), 'utf8');
+  const dbSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'db.js'), 'utf8');
+  const driveSource = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'views', 'drive.js'), 'utf8');
+  const draftsSource = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'features', 'drafts.js'), 'utf8');
+  assert.match(dbSource, /CREATE TABLE IF NOT EXISTS drafts/);
+  assert.match(appSource, /app\.get\('\/drive\/drafts'/);
+  assert.match(appSource, /app\.post\('\/drive\/drafts'/);
+  assert.match(appSource, /app\.put\('\/drive\/drafts\/:id'/);
+  assert.match(appSource, /app\.delete\('\/drive\/drafts\/:id'/);
+  assert.match(appSource, /app\.post\('\/drive\/drafts\/:id\/save-to-drive'/);
+  assert.match(driveSource, /openDraftsCenter/);
+  assert.match(driveSource, /data-drafts/);
+  assert.match(draftsSource, /DRAFT_VERSION_CONFLICT/);
+  assert.match(draftsSource, /save-to-drive/);
 });

@@ -121,7 +121,7 @@ after(async () => {
 
 test('数据库使用 SHA-256 基线结构', async () => {
   const version = await dbModule.get('PRAGMA user_version');
-  assert.equal(version.user_version, 6);
+  assert.equal(version.user_version, 7);
   const columns = await dbModule.all('PRAGMA table_info(files)');
   assert.deepEqual(columns.map((column) => column.name), ['id', 'sha256', 'size', 'mime_type', 'created_at', 'unreferenced_at']);
   await assert.rejects(
@@ -969,4 +969,140 @@ test('文件夹删除后可重建同名且活跃同名仍被拒绝', async () =>
   const shadow = await createFolder(token, name, sibling);
   const moveIntoRoot = await api('/drive/move', { method: 'POST', token, body: { type: 'folder', id: shadow, targetFolderId: null } });
   assert.equal(moveIntoRoot.response.status, 409);
+});
+
+test('跨设备多草稿支持创建、排序、冲突检测、过期清理与转存网盘', async () => {
+  const alice = await registerAndLogin(`draft-alice-${crypto.randomUUID()}`);
+  const bob = await registerAndLogin(`draft-bob-${crypto.randomUUID()}`);
+
+  // 创建多条草稿，包含永久与有限有效期，以及大于全局 128kb JSON 上限但小于 256kb 的正文
+  const largeText = `${'你好世界\n'.repeat(20000)}tail`; // ~220 KB UTF-8 (> 128 KB, < 256 KB)
+  const first = await api('/drive/drafts', {
+    method: 'POST',
+    token: alice,
+    body: { title: '第一条草稿', content: '初始内容', expiresIn: '7' },
+  });
+  assert.equal(first.response.status, 201);
+  assert.equal(first.data.draft.version, 1);
+  assert.ok(first.data.draft.expiresAt);
+
+  const second = await api('/drive/drafts', {
+    method: 'POST',
+    token: alice,
+    body: { title: '大文本片段', content: largeText, expiresIn: '' },
+  });
+  assert.equal(second.response.status, 201);
+  assert.equal(second.data.draft.expiresAt, null);
+  assert.equal(second.data.draft.byteSize, Buffer.byteLength(largeText, 'utf8'));
+
+  // 列表按 updatedAt DESC 排序，只返回摘要不传全量 content
+  const list = await api('/drive/drafts', { token: alice });
+  assert.equal(list.response.status, 200);
+  assert.equal(list.data.items.length, 2);
+  assert.equal(list.data.items[0].id, second.data.draft.id);
+  assert.equal(list.data.items[0].content, undefined);
+  assert.ok(list.data.items[0].preview.length <= 123);
+
+  // 跨用户隔离：Bob 不能读取、修改、删除或转存 Alice 的草稿
+  assert.equal((await api(`/drive/drafts/${first.data.draft.id}`, { token: bob })).response.status, 404);
+  assert.equal((await api(`/drive/drafts/${first.data.draft.id}`, {
+    method: 'PUT',
+    token: bob,
+    body: { content: 'hack' },
+  })).response.status, 404);
+  assert.equal((await api(`/drive/drafts/${first.data.draft.id}`, { method: 'DELETE', token: bob })).response.status, 404);
+  assert.equal((await api(`/drive/drafts/${first.data.draft.id}/save-to-drive`, {
+    method: 'POST',
+    token: bob,
+    body: { name: 'steal.txt' },
+  })).response.status, 404);
+
+  // 版本乐观锁与冲突覆盖
+  const updated = await api(`/drive/drafts/${first.data.draft.id}`, {
+    method: 'PUT',
+    token: alice,
+    body: { title: '第一条草稿-设备B', content: '设备B更新内容', expectedVersion: 1 },
+  });
+  assert.equal(updated.response.status, 200);
+  assert.equal(updated.data.draft.version, 2);
+
+  const conflict = await api(`/drive/drafts/${first.data.draft.id}`, {
+    method: 'PUT',
+    token: alice,
+    body: { content: '设备A过期版本写入', expectedVersion: 1 },
+  });
+  assert.equal(conflict.response.status, 409);
+  assert.equal(conflict.data.code, 'DRAFT_VERSION_CONFLICT');
+  assert.equal(conflict.data.latest.content, '设备B更新内容');
+  assert.equal(conflict.data.latest.version, 2);
+
+  const forced = await api(`/drive/drafts/${first.data.draft.id}`, {
+    method: 'PUT',
+    token: alice,
+    body: { content: '设备A强制覆盖', expectedVersion: 1, force: true },
+  });
+  assert.equal(forced.response.status, 200);
+  assert.equal(forced.data.draft.version, 3);
+
+  // 单条大小超限返回 413
+  const oversized = await api('/drive/drafts', {
+    method: 'POST',
+    token: alice,
+    body: { title: '超大草稿', content: 'a'.repeat(256 * 1024 + 1) },
+  });
+  assert.equal(oversized.response.status, 413);
+
+  // 转存为正式网盘文件（默认保留草稿，支持目录归档与后续下载/分享）
+  const folderId = await createFolder(alice, 'draft-archive');
+  const saved = await api(`/drive/drafts/${first.data.draft.id}/save-to-drive`, {
+    method: 'POST',
+    token: alice,
+    body: { folderId, name: '设备同步记录.md', deleteDraft: false },
+  });
+  assert.equal(saved.response.status, 200);
+  assert.equal(saved.data.file.name, '设备同步记录.md');
+
+  const driveList = await api(`/drive?folderId=${folderId}`, { token: alice });
+  assert.equal(driveList.data.files.length, 1);
+  const downloaded = await api(`/files/${driveList.data.files[0].sha256}/download`, { token: alice });
+  assert.equal(downloaded.data.toString('utf8'), '设备A强制覆盖');
+
+  // 原草稿默认仍保留
+  const stillThere = await api(`/drive/drafts/${first.data.draft.id}`, { token: alice });
+  assert.equal(stillThere.response.status, 200);
+
+  // 过期草稿不可读取且会被清理任务删除
+  const expiring = await api('/drive/drafts', {
+    method: 'POST',
+    token: alice,
+    body: { title: '即将过期', content: 'temp', expiresIn: '1' },
+  });
+  assert.equal(expiring.response.status, 201);
+  const pastIso = new Date(Date.now() - 1000).toISOString();
+  await dbModule.run('UPDATE drafts SET expires_at = ? WHERE id = ?', [pastIso, expiring.data.draft.id]);
+  assert.equal((await api(`/drive/drafts/${expiring.data.draft.id}`, { token: alice })).response.status, 404);
+  const cleanedCount = await appModule.cleanupExpiredDrafts();
+  assert.ok(cleanedCount >= 1);
+
+  // 删除草稿后从列表消失
+  assert.equal((await api(`/drive/drafts/${second.data.draft.id}`, { method: 'DELETE', token: alice })).response.status, 200);
+  const afterDelete = await api('/drive/drafts', { token: alice });
+  assert.equal(afterDelete.data.items.length, 1);
+
+  // 校验草稿数量上限（50 条）
+  for (let index = 0; index < 49; index++) {
+    const res = await api('/drive/drafts', {
+      method: 'POST',
+      token: alice,
+      body: { title: `d-${index}`, content: String(index) },
+    });
+    assert.equal(res.response.status, 201);
+  }
+  const overLimit = await api('/drive/drafts', {
+    method: 'POST',
+    token: alice,
+    body: { title: 'overflow', content: 'x' },
+  });
+  assert.equal(overLimit.response.status, 409);
+  assert.equal(overLimit.data.code, 'DRAFT_LIMIT_EXCEEDED');
 });

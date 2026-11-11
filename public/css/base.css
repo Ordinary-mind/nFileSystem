@@ -32,11 +32,11 @@ body {
   letter-spacing: 0;
 }
 
-button, input { font: inherit; letter-spacing: 0; }
+button, input, textarea, select { font: inherit; letter-spacing: 0; }
 button { color: inherit; }
 button, a { -webkit-tap-highlight-color: transparent; }
 
-button:focus-visible, input:focus-visible, [tabindex]:focus-visible {
+button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-visible, [tabindex]:focus-visible {
   outline: 3px solid rgba(54, 89, 217, 0.25);
   outline-offset: 2px;
 }

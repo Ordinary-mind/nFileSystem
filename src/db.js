@@ -329,7 +329,7 @@ async function assertBaselineDatabase() {
     WHERE type = 'table' AND name NOT LIKE 'sqlite_%'
   `);
   if (version.user_version === 0 && tables.count === 0) return;
-  if (![1, 2, 3, 4, 5, 6].includes(version.user_version)) {
+  if (![1, 2, 3, 4, 5, 6, 7].includes(version.user_version)) {
     throw new Error('数据库不是当前基线版本，请清空 DATA_DIR 后重新启动');
   }
   const fileColumns = await rawAll('PRAGMA table_info(files)');
@@ -550,12 +550,26 @@ async function initDb() {
           used_at TEXT,
           created_at TEXT DEFAULT (datetime('now'))
         );
+
+        -- v7：跨设备多草稿（纯文本直存 SQLite，不占用 SHA-256 物理存储）
+        CREATE TABLE IF NOT EXISTS drafts (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          title TEXT NOT NULL DEFAULT '',
+          content TEXT NOT NULL DEFAULT '',
+          version INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1),
+          expires_at TEXT,
+          created_at TEXT NOT NULL DEFAULT (datetime('now')),
+          updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
       `);
 
       await rawExec(`
         CREATE UNIQUE INDEX IF NOT EXISTS idx_files_sha256 ON files(sha256);
         CREATE UNIQUE INDEX IF NOT EXISTS idx_integrations_client_id ON integrations(client_id);
         CREATE INDEX IF NOT EXISTS idx_oauth_codes_integration ON oauth_authorization_codes(integration_id, created_at);
+        CREATE INDEX IF NOT EXISTS idx_drafts_user_updated ON drafts(user_id, updated_at DESC, id DESC);
+        CREATE INDEX IF NOT EXISTS idx_drafts_expires ON drafts(expires_at);
         CREATE INDEX IF NOT EXISTS idx_user_folders_list ON user_folders(user_id, parent_id, name);
         CREATE INDEX IF NOT EXISTS idx_user_files_list ON user_files(user_id, folder_id, id DESC);
         CREATE INDEX IF NOT EXISTS idx_user_files_duplicate ON user_files(user_id, folder_id, file_id, name);
@@ -584,7 +598,7 @@ async function initDb() {
       `);
       await createIntegrityTriggers();
       await createSearchIndex();
-      await rawRun('PRAGMA user_version = 6');
+      await rawRun('PRAGMA user_version = 7');
       await rawRun('COMMIT');
     } catch (err) {
       await rawRun('ROLLBACK');

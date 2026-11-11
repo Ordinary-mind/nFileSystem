@@ -65,6 +65,8 @@ const MAX_FOLDER_DEPTH = parseIntegerEnv('MAX_FOLDER_DEPTH', 128, 8, 512);
 const STALE_TEMP_MAX_AGE_MS = parseIntegerEnv('STALE_TEMP_MAX_AGE_MS', 24 * 60 * 60 * 1000, 60 * 1000, 30 * 24 * 60 * 60 * 1000);
 const TRASH_RETENTION_DAYS = parseIntegerEnv('TRASH_RETENTION_DAYS', 7, 1, 3650);
 const TRASH_RETENTION_MS = TRASH_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+const MAX_DRAFT_BYTES = parseIntegerEnv('MAX_DRAFT_BYTES', 256 * 1024, 1024, 2 * 1024 * 1024);
+const MAX_DRAFTS_PER_USER = parseIntegerEnv('MAX_DRAFTS_PER_USER', 50, 1, 500);
 
 let activeUploads = 0;
 let serverInstance = null;
@@ -172,7 +174,14 @@ app.use((req, res, next) => {
   });
   next();
 });
-app.use(express.json({ limit: '128kb', strict: true }));
+const defaultJsonParser = express.json({ limit: '128kb', strict: true });
+const draftJsonParser = express.json({ limit: MAX_DRAFT_BYTES * 2 + 64 * 1024, strict: true });
+app.use((req, res, next) => {
+  if (req.path.startsWith('/drive/drafts') && (req.method === 'POST' || req.method === 'PUT')) {
+    return draftJsonParser(req, res, next);
+  }
+  return defaultJsonParser(req, res, next);
+});
 
 const uploader = multer({
   dest: tempRoot,
@@ -214,6 +223,16 @@ function uploadMiddleware(req, res, next) {
   });
 }
 
+async function ensureDiskSpace(requiredBytes = 0) {
+  if (MIN_FREE_BYTES > 0 && typeof fs.promises.statfs === 'function') {
+    const stat = await fs.promises.statfs(uploadRoot);
+    const available = Number(stat.bavail) * Number(stat.bsize);
+    if (available < MIN_FREE_BYTES + requiredBytes) {
+      throw new HttpError(507, '存储空间不足，请联系管理员', 'INSUFFICIENT_STORAGE');
+    }
+  }
+}
+
 async function uploadCapacity(req, res, next) {
   if (activeUploads >= MAX_UPLOAD_CONCURRENCY) {
     return res.status(503).set('Retry-After', '3').json({ message: '当前上传任务较多，请稍后重试' });
@@ -227,13 +246,7 @@ async function uploadCapacity(req, res, next) {
     return res.status(413).json({ message: '单次上传总大小超出限制' });
   }
 
-  if (MIN_FREE_BYTES > 0 && typeof fs.promises.statfs === 'function') {
-    const stat = await fs.promises.statfs(uploadRoot);
-    const available = Number(stat.bavail) * Number(stat.bsize);
-    if (available < MIN_FREE_BYTES + contentLength) {
-      return res.status(507).json({ message: '存储空间不足，请联系管理员' });
-    }
-  }
+  await ensureDiskSpace(contentLength);
 
   activeUploads++;
   let released = false;
@@ -2448,6 +2461,261 @@ app.post('/drive/move', authRequired, asyncRoute(async (req, res) => {
   res.json({ message: '移动成功' });
 }));
 
+const DRAFT_EXPIRY_DAYS = [1, 7, 30];
+
+function parseDraftExpiry(value, defaultDays = '7') {
+  const raw = value === undefined ? defaultDays : value;
+  if (raw === null || raw === '' || raw === 'never') return null;
+  const days = Number(raw);
+  if (!DRAFT_EXPIRY_DAYS.includes(days)) throw new HttpError(400, '草稿有效期档位不合法');
+  return new Date(Date.now() + days * 24 * 60 * 60 * 1000).toISOString();
+}
+
+function normalizeDraftTitle(value) {
+  if (value === undefined || value === null) return '';
+  if (typeof value !== 'string') throw new HttpError(400, '草稿标题必须是文本');
+  const title = value.normalize('NFC').replace(/[\r\n\x00-\x1f\x7f]/g, ' ').trim();
+  if (title.length > 120) throw new HttpError(400, '草稿标题不能超过 120 个字符');
+  return title;
+}
+
+function normalizeDraftContent(value) {
+  if (value === undefined || value === null) return '';
+  if (typeof value !== 'string') throw new HttpError(400, '草稿内容必须是文本');
+  if (Buffer.byteLength(value, 'utf8') > MAX_DRAFT_BYTES) {
+    throw new HttpError(413, `单条草稿内容不能超过 ${Math.floor(MAX_DRAFT_BYTES / 1024)} KB`, 'DRAFT_TOO_LARGE');
+  }
+  return value;
+}
+
+function buildDraftPreview(text) {
+  const singleLine = String(text || '').replace(/\s+/g, ' ').trim();
+  return singleLine.length > 120 ? `${singleLine.slice(0, 120)}...` : singleLine;
+}
+
+function formatDraftRow(row, includeContent = false) {
+  const previewSource = row.snippet !== undefined ? row.snippet : row.content;
+  const byteSize = row.byte_size !== undefined
+    ? Number(row.byte_size)
+    : Buffer.byteLength(row.content || '', 'utf8');
+  const payload = {
+    id: row.id,
+    title: row.title || '',
+    preview: buildDraftPreview(previewSource),
+    byteSize,
+    version: row.version,
+    expiresAt: row.expires_at,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+  if (includeContent) payload.content = row.content || '';
+  return payload;
+}
+
+function deriveDraftFileName(rawName, title) {
+  if (rawName !== undefined && rawName !== null && String(rawName).trim() !== '') {
+    const normalized = normalizeFileName(rawName);
+    if (!normalized) throw new HttpError(400, '文件名不合法');
+    return normalized;
+  }
+  const cleaned = String(title || '')
+    .normalize('NFC')
+    .replace(/[/\\<>:"|?*\x00-\x1f\x7f]/g, ' ')
+    .trim()
+    .replace(/^\.+|\.+$/g, '');
+  const base = cleaned || '草稿';
+  const candidate = /\.[A-Za-z0-9]{1,16}$/.test(base) ? base : `${base}.txt`;
+  let trimmed = candidate;
+  while (Buffer.byteLength(trimmed, 'utf8') > 255) trimmed = trimmed.slice(0, -1);
+  return normalizeFileName(trimmed) || '草稿.txt';
+}
+
+function guessTextMimeType(fileName) {
+  const ext = String(fileName || '').split('.').pop().toLowerCase();
+  const mimeMap = {
+    md: 'text/markdown; charset=utf-8',
+    json: 'application/json; charset=utf-8',
+    csv: 'text/csv; charset=utf-8',
+    html: 'text/html; charset=utf-8',
+    htm: 'text/html; charset=utf-8',
+    css: 'text/css; charset=utf-8',
+    js: 'application/javascript; charset=utf-8',
+    xml: 'application/xml; charset=utf-8',
+  };
+  return mimeMap[ext] || 'text/plain; charset=utf-8';
+}
+
+async function cleanupExpiredDrafts(executor = run, nowIso = new Date().toISOString()) {
+  const result = await executor(
+    'DELETE FROM drafts WHERE expires_at IS NOT NULL AND expires_at <= ?',
+    [nowIso]
+  );
+  return result.changes || 0;
+}
+
+app.get('/drive/drafts', authRequired, asyncRoute(async (req, res) => {
+  const nowIso = new Date().toISOString();
+  const rows = await all(`
+    SELECT id, title, substr(content, 1, 240) AS snippet, length(CAST(content AS BLOB)) AS byte_size,
+           version, expires_at, created_at, updated_at
+    FROM drafts
+    WHERE user_id = ? AND (expires_at IS NULL OR expires_at > ?)
+    ORDER BY updated_at DESC, id DESC
+  `, [req.user.id, nowIso]);
+  res.json({
+    items: rows.map((row) => formatDraftRow(row, false)),
+    limits: { maxBytes: MAX_DRAFT_BYTES, maxCount: MAX_DRAFTS_PER_USER },
+  });
+}));
+
+app.get('/drive/drafts/:id', authRequired, asyncRoute(async (req, res) => {
+  const id = parseRequiredId(req.params.id, 'id');
+  const nowIso = new Date().toISOString();
+  const row = await get(`
+    SELECT id, title, content, version, expires_at, created_at, updated_at
+    FROM drafts
+    WHERE id = ? AND user_id = ? AND (expires_at IS NULL OR expires_at > ?)
+  `, [id, req.user.id, nowIso]);
+  if (!row) throw new HttpError(404, '草稿不存在或已过期');
+  res.json({ draft: formatDraftRow(row, true) });
+}));
+
+app.post('/drive/drafts', authRequired, asyncRoute(async (req, res) => {
+  const body = getRequestBody(req);
+  const title = normalizeDraftTitle(body.title);
+  const content = normalizeDraftContent(body.content);
+  const expiresAt = parseDraftExpiry(body.expiresIn, '7');
+  const nowIso = new Date().toISOString();
+
+  const created = await transaction(async (tx) => {
+    await cleanupExpiredDrafts(tx.run, nowIso);
+    const countRow = await tx.get('SELECT COUNT(*) AS total FROM drafts WHERE user_id = ?', [req.user.id]);
+    if (Number(countRow.total) >= MAX_DRAFTS_PER_USER) {
+      throw new HttpError(409, `最多保留 ${MAX_DRAFTS_PER_USER} 条有效草稿，请先清理旧草稿`, 'DRAFT_LIMIT_EXCEEDED');
+    }
+    const inserted = await tx.run(`
+      INSERT INTO drafts(user_id, title, content, version, expires_at, created_at, updated_at)
+      VALUES (?, ?, ?, 1, ?, ?, ?)
+    `, [req.user.id, title, content, expiresAt, nowIso, nowIso]);
+    return tx.get(
+      'SELECT id, title, content, version, expires_at, created_at, updated_at FROM drafts WHERE id = ?',
+      [inserted.lastID]
+    );
+  });
+
+  res.status(201).json({ draft: formatDraftRow(created, true) });
+}));
+
+app.put('/drive/drafts/:id', authRequired, asyncRoute(async (req, res) => {
+  const id = parseRequiredId(req.params.id, 'id');
+  const body = getRequestBody(req);
+  const hasTitle = Object.hasOwn(body, 'title');
+  const hasContent = Object.hasOwn(body, 'content');
+  const hasExpiry = Object.hasOwn(body, 'expiresIn');
+  const nextTitleInput = hasTitle ? normalizeDraftTitle(body.title) : undefined;
+  const nextContentInput = hasContent ? normalizeDraftContent(body.content) : undefined;
+  const nextExpiryInput = hasExpiry ? parseDraftExpiry(body.expiresIn) : undefined;
+  const expectedVersion = body.expectedVersion !== undefined && body.expectedVersion !== null
+    ? parseRequiredId(body.expectedVersion, 'expectedVersion')
+    : null;
+  const force = Boolean(body.force);
+  const nowIso = new Date().toISOString();
+
+  const result = await transaction(async (tx) => {
+    const existing = await tx.get(`
+      SELECT id, title, content, version, expires_at, created_at, updated_at
+      FROM drafts
+      WHERE id = ? AND user_id = ? AND (expires_at IS NULL OR expires_at > ?)
+    `, [id, req.user.id, nowIso]);
+    if (!existing) throw new HttpError(404, '草稿不存在或已过期');
+    if (expectedVersion !== null && !force && existing.version !== expectedVersion) {
+      return { conflict: true, latest: formatDraftRow(existing, true) };
+    }
+    const title = hasTitle ? nextTitleInput : existing.title;
+    const content = hasContent ? nextContentInput : existing.content;
+    const expiresAt = hasExpiry ? nextExpiryInput : existing.expires_at;
+    const nextVersion = existing.version + 1;
+    await tx.run(`
+      UPDATE drafts
+      SET title = ?, content = ?, expires_at = ?, version = ?, updated_at = ?
+      WHERE id = ? AND user_id = ?
+    `, [title, content, expiresAt, nextVersion, nowIso, id, req.user.id]);
+    return {
+      conflict: false,
+      draft: formatDraftRow({
+        ...existing,
+        title,
+        content,
+        expires_at: expiresAt,
+        version: nextVersion,
+        updated_at: nowIso,
+      }, false),
+    };
+  });
+
+  if (result.conflict) {
+    res.status(409).json({
+      message: '草稿已在其他设备更新',
+      code: 'DRAFT_VERSION_CONFLICT',
+      latest: result.latest,
+    });
+    return;
+  }
+  res.json({ draft: result.draft });
+}));
+
+app.delete('/drive/drafts/:id', authRequired, asyncRoute(async (req, res) => {
+  const id = parseRequiredId(req.params.id, 'id');
+  const result = await run('DELETE FROM drafts WHERE id = ? AND user_id = ?', [id, req.user.id]);
+  if (!result.changes) throw new HttpError(404, '草稿不存在');
+  res.json({ message: '草稿已删除' });
+}));
+
+app.post('/drive/drafts/:id/save-to-drive', authRequired, asyncRoute(async (req, res) => {
+  const id = parseRequiredId(req.params.id, 'id');
+  const body = getRequestBody(req);
+  const folderId = parseOptionalId(body.folderId, 'folderId');
+  const deleteDraft = Boolean(body.deleteDraft);
+  const nowIso = new Date().toISOString();
+
+  const draft = await get(`
+    SELECT id, title, content
+    FROM drafts
+    WHERE id = ? AND user_id = ? AND (expires_at IS NULL OR expires_at > ?)
+  `, [id, req.user.id, nowIso]);
+  if (!draft) throw new HttpError(404, '草稿不存在或已过期');
+
+  const fileName = deriveDraftFileName(body.name, draft.title);
+  const buffer = Buffer.from(draft.content || '', 'utf8');
+  await ensureDiskSpace(buffer.length);
+  await ensureStorageDirs();
+  const tempPath = path.join(tempRoot, `draft-${crypto.randomUUID()}.tmp`);
+
+  try {
+    await fs.promises.writeFile(tempPath, buffer);
+    const hashes = await calculateHashes(tempPath);
+    const saved = await persistUploadBatch(req.user.id, folderId, [{
+      path: tempPath,
+      originalName: fileName,
+      mimeType: guessTextMimeType(fileName),
+      ...hashes,
+    }]);
+    if (deleteDraft) {
+      await run('DELETE FROM drafts WHERE id = ? AND user_id = ?', [id, req.user.id]);
+    }
+    addLog({
+      userId: req.user.id,
+      action: 'draft_save_to_drive',
+      targetType: 'file',
+      targetId: saved[0]?.id ?? null,
+      detail: JSON.stringify({ draftId: id, folderId, deleteDraft }),
+    }, req);
+    res.json({ message: '已保存为网盘文件', file: saved[0], deletedDraft: deleteDraft });
+  } finally {
+    await cleanupTempFiles([{ path: tempPath }]);
+  }
+}));
+
 app.post('/files/:sha256/download-ticket', authRequired, asyncRoute(async (req, res) => {
   const sha256 = String(req.params.sha256 || '').toLowerCase();
   if (!isDigest(sha256, 64)) throw new HttpError(400, 'sha256 不合法');
@@ -2512,6 +2780,14 @@ app.get('/files/:sha256/thumbnail', authRequired, asyncRoute(async (req, res) =>
 
 app.use((err, _req, res, next) => {
   if (res.headersSent) return next(err);
+  if (err && err.type === 'entity.too.large') {
+    res.status(413).json({ message: '请求内容过大', code: 'PAYLOAD_TOO_LARGE' });
+    return;
+  }
+  if (err && err.type === 'entity.parse.failed') {
+    res.status(400).json({ message: 'JSON 格式不合法', code: 'INVALID_JSON' });
+    return;
+  }
   if (err instanceof HttpError || err instanceof VerificationError) {
     if (err.retryAfter) res.set('Retry-After', String(err.retryAfter));
     res.status(err.status).json({ message: err.message, code: err.code });
@@ -2539,10 +2815,11 @@ async function bootstrap(port = PORT) {
   await initDb();
   await migrateShareTokenEncryption();
   await cleanupVerificationChallenges();
+  const expiredDraftCount = await cleanupExpiredDrafts();
   const staleCount = await cleanupStaleTempFiles(STALE_TEMP_MAX_AGE_MS);
   const orphanCount = await garbageCollectUnreferencedFiles();
-  if (staleCount || orphanCount) {
-    console.log(`启动清理完成: 临时文件 ${staleCount} 个, 无引用文件 ${orphanCount} 个`);
+  if (staleCount || orphanCount || expiredDraftCount) {
+    console.log(`启动清理完成: 临时文件 ${staleCount} 个, 无引用文件 ${orphanCount} 个, 过期草稿 ${expiredDraftCount} 条`);
   }
 
   maintenanceTimer = setInterval(() => {
@@ -2550,6 +2827,8 @@ async function bootstrap(port = PORT) {
       .catch((err) => console.error('定期清理临时文件失败:', err.message));
     cleanupVerificationChallenges()
       .catch((err) => console.error('定期清理验证码失败:', err.message));
+    cleanupExpiredDrafts()
+      .catch((err) => console.error('定期清理过期草稿失败:', err.message));
     garbageCollectUnreferencedFiles()
       .catch((err) => console.error('定期清理回收站失败:', err.message));
   }, 6 * 60 * 60 * 1000);
@@ -2597,5 +2876,6 @@ module.exports = {
   bootstrap,
   shutdown,
   garbageCollectUnreferencedFiles,
+  cleanupExpiredDrafts,
   migrateShareTokenEncryption,
 };
