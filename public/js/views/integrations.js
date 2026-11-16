@@ -151,9 +151,12 @@ export function mountIntegrations(root, integrationId, navigate) {
         <div><h2>${escapeHtml(activeIntegration.name)}</h2><p>根目录：${escapeHtml(activeIntegration.root_folder_name || activeIntegration.root_folder_id)}</p></div>
         <span class="status-badge ${activeIntegration.enabled === 1 ? 'enabled' : 'disabled'}">${activeIntegration.enabled === 1 ? '已启用' : '已停用'}</span>
       </section>
-      <div class="chip-row detail-scopes">${scopeChips(activeIntegration.scopes)}</div>
+      <div class="detail-scopes-row">
+        <div class="chip-row detail-scopes">${scopeChips(activeIntegration.scopes)}</div>
+        <button type="button" class="text-button" data-edit-scopes>编辑权限</button>
+      </div>
       <section class="integration-oauth">
-        <div class="section-heading"><h2>授权登录</h2><button type="button" class="text-button" data-reset-client>重置凭证</button></div>
+        <div class="section-heading"><h2>授权登录</h2><div class="heading-actions"><button type="button" class="text-button" data-edit-redirects>编辑回跳地址</button><button type="button" class="text-button" data-reset-client>重置凭证</button></div></div>
         <ul class="integration-oauth-list">
           <li>client_id：<code>${escapeHtml(activeIntegration.clientId || '未生成')}</code></li>
           <li>回跳地址：${redirectUris.length ? redirectUris.map((uri) => `<code>${escapeHtml(uri)}</code>`).join('<br>') : '未配置'}</li>
@@ -173,6 +176,59 @@ export function mountIntegrations(root, integrationId, navigate) {
       openTokenForm(token);
     }));
     content.querySelector('[data-reset-client]').addEventListener('click', resetClientCredentials);
+    content.querySelector('[data-edit-redirects]').addEventListener('click', openRedirectUrisForm);
+    content.querySelector('[data-edit-scopes]').addEventListener('click', openScopesForm);
+  }
+
+  function openScopesForm() {
+    const panel = openOverlay({
+      title: '编辑应用权限',
+      content: `
+        <form class="dialog-form" data-form>
+          <fieldset class="scope-field"><legend>应用权限</legend>${scopeOptions(activeIntegration.scopes)}</fieldset>
+          <p class="field-hint">收窄权限立即生效，已有 API Token 与访问令牌会按新权限自动失效。取消「读取账号身份」后，该应用将无法用于授权登录。</p>
+        </form>`,
+      submitLabel: '保存权限',
+      onSubmit: async ({ overlay, close }) => {
+        const form = overlay.querySelector('[data-form]');
+        const scopes = Array.from(form.querySelectorAll('[name="scopes"]:checked')).map((input) => input.value);
+        if (!scopes.length) { showToast('请至少保留一项权限', 'error'); return; }
+        try {
+          await request(`/integrations/${integrationId}`, { method: 'PUT', body: { scopes } });
+          close();
+          showToast('应用权限已更新');
+          loadDetail();
+        } catch (error) { showToast(error.message, 'error'); }
+      },
+    });
+    panel.overlay.querySelector('[data-form]').addEventListener('submit', (event) => { event.preventDefault(); panel.overlay.querySelector('[data-submit]').click(); });
+  }
+
+  function openRedirectUrisForm() {
+    const current = Array.isArray(activeIntegration.redirectUris) ? activeIntegration.redirectUris : [];
+    const panel = openOverlay({
+      title: '编辑回跳地址',
+      content: `
+        <form class="dialog-form" data-form>
+          <div class="field-group">
+            <label class="field-label">授权回跳地址（可选）</label>
+            <textarea class="text-field" name="redirectUris" rows="3" placeholder="https://blog.example.com/api/auth/oauth/callback">${escapeHtml(current.join('\n'))}</textarea>
+            <p class="field-hint">每行一个，最多 5 个，授权登录时按原样精确匹配；只接受 HTTPS（本机调试可用 localhost 的 HTTP）。留空表示不登记回跳地址。修改后正在进行的授权流程需重新发起。</p>
+          </div>
+        </form>`,
+      submitLabel: '保存',
+      onSubmit: async ({ overlay, close }) => {
+        const form = overlay.querySelector('[data-form]');
+        const redirectUris = form.redirectUris.value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+        try {
+          await request(`/integrations/${integrationId}`, { method: 'PUT', body: { redirectUris } });
+          close();
+          showToast('回跳地址已更新');
+          loadDetail();
+        } catch (error) { showToast(error.message, 'error'); }
+      },
+    });
+    panel.overlay.querySelector('[data-form]').addEventListener('submit', (event) => { event.preventDefault(); panel.overlay.querySelector('[data-submit]').click(); });
   }
 
   async function resetClientCredentials() {

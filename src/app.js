@@ -692,6 +692,19 @@ function parseScopesForRoute(scopes) {
     .filter(Boolean);
 }
 
+// 接入应用可申请的权限白名单，创建与更新共用。
+const INTEGRATION_SCOPES = ['files:upload', 'files:read', 'files:delete', 'links:create', 'user:read'];
+const DEFAULT_INTEGRATION_SCOPES = ['files:upload', 'files:read', 'files:delete', 'links:create'];
+
+function normalizeIntegrationScopes(scopes) {
+  const values = Array.isArray(scopes) ? scopes : String(scopes || '').split(/[\s,]+/);
+  const unique = [...new Set(values.map((scope) => String(scope).trim()).filter(Boolean))];
+  if (!unique.length) throw new HttpError(400, '应用权限不能为空');
+  const invalid = unique.filter((scope) => !INTEGRATION_SCOPES.includes(scope));
+  if (invalid.length) throw new HttpError(400, `未知的应用权限：${invalid.join('、')}`);
+  return unique;
+}
+
 function normalizeTokenName(name) {
   const value = String(name || '').trim();
   if (!value || value.length > 64) return null;
@@ -840,7 +853,8 @@ app.post('/integrations', authRequired, async (req, res) => {
       }
     }
 
-    const normalizedScopes = normalizeScopes(scopes, ['files:upload', 'files:read', 'files:delete', 'links:create']);
+    const requestedScopes = scopes === undefined || scopes === null ? DEFAULT_INTEGRATION_SCOPES : scopes;
+    const normalizedScopes = normalizeIntegrationScopes(requestedScopes).join(',');
     // OAuth 客户端凭证：client_secret 只保存 sha256，明文仅在创建响应中返回一次。
     const clientId = randomToken('nfs_client');
     const clientSecret = randomToken('nfs_cs');
@@ -917,16 +931,21 @@ app.post('/integrations/:id/tokens', authRequired, async (req, res) => {
 app.get('/integrations/:id/tokens', authRequired, async (req, res) => {
   try {
     const { id } = req.params;
-    const integration = await get('SELECT id FROM integrations WHERE id = ? AND user_id = ?', [id, req.user.id]);
+    const integration = await get('SELECT id, scopes FROM integrations WHERE id = ? AND user_id = ?', [id, req.user.id]);
     if (!integration) return res.status(404).json({ message: '接入应用不存在' });
 
-    const tokens = await all(
+    // 应用权限被收窄后，Token 上残留的超集 scope 已不生效，按当前应用权限求交集后返回。
+    const allowedScopes = parseScopesForRoute(integration.scopes);
+    const tokens = (await all(
       `SELECT id, name, scopes, expires_at, revoked_at, last_used_at, created_at
        FROM api_tokens
        WHERE integration_id = ? AND user_id = ?
        ORDER BY id DESC`,
       [id, req.user.id]
-    );
+    )).map((token) => ({
+      ...token,
+      scopes: parseScopesForRoute(token.scopes).filter((scope) => allowedScopes.includes(scope)).join(','),
+    }));
     return res.json({ tokens });
   } catch (err) {
     return res.status(500).json({ message: '获取 API Token 失败', error: err.message });
@@ -968,20 +987,68 @@ app.put('/integrations/:integrationId/tokens/:tokenId', authRequired, async (req
   }
 });
 
-app.put('/integrations/:id', authRequired, async (req, res) => {
-  try {
-    const { id } = req.params;
-    const enabled = req.body.enabled === true || req.body.enabled === 1 ? 1 : 0;
-    const result = await run(
-      'UPDATE integrations SET enabled = ? WHERE id = ? AND user_id = ?',
-      [enabled, id, req.user.id]
-    );
-    if (!result.changes) return res.status(404).json({ message: '接入应用不存在' });
-    return res.json({ message: enabled ? '接入应用已启用' : '接入应用已禁用', enabled: Boolean(enabled) });
-  } catch (err) {
-    return res.status(500).json({ message: '更新接入应用失败', error: err.message });
+// 更新接入应用：支持单独更新应用权限、启用状态或回跳地址，未传的字段保持原值。
+app.put('/integrations/:id', authRequired, asyncRoute(async (req, res) => {
+  const body = req.body || {};
+  const integration = await get('SELECT id FROM integrations WHERE id = ? AND user_id = ?', [req.params.id, req.user.id]);
+  if (!integration) throw new HttpError(404, '接入应用不存在');
+
+  const updates = [];
+  const params = [];
+  const messages = [];
+  let enabled = null;
+  let redirectUris = null;
+  let scopes = null;
+
+  if (body.scopes !== undefined) {
+    scopes = normalizeIntegrationScopes(body.scopes);
+    updates.push('scopes = ?');
+    params.push(scopes.join(','));
+    messages.push('应用权限已更新');
   }
-});
+  if (body.enabled !== undefined) {
+    enabled = body.enabled === true || body.enabled === 1 ? 1 : 0;
+    updates.push('enabled = ?');
+    params.push(enabled);
+    messages.push(enabled ? '接入应用已启用' : '接入应用已禁用');
+  }
+  if (body.redirectUris !== undefined) {
+    redirectUris = normalizeRedirectUris(body.redirectUris);
+    updates.push('redirect_uris = ?');
+    params.push(redirectUris.join('\n'));
+    messages.push('回跳地址已更新');
+  }
+  if (!updates.length) throw new HttpError(400, '没有需要更新的内容');
+
+  await run(
+    `UPDATE integrations SET ${updates.join(', ')} WHERE id = ? AND user_id = ?`,
+    [...params, integration.id, req.user.id]
+  );
+  if (scopes) {
+    addLog({
+      userId: req.user.id,
+      action: 'integration_scopes_update',
+      targetType: 'integration',
+      targetId: integration.id,
+      detail: JSON.stringify({ scopes }),
+    }, req);
+  }
+  if (redirectUris) {
+    addLog({
+      userId: req.user.id,
+      action: 'integration_redirect_uris_update',
+      targetType: 'integration',
+      targetId: integration.id,
+      detail: JSON.stringify({ redirectUris }),
+    }, req);
+  }
+  return res.json({
+    message: messages.join('，'),
+    enabled: enabled === null ? undefined : Boolean(enabled),
+    redirectUris: redirectUris || undefined,
+    scopes: scopes || undefined,
+  });
+}));
 
 // 重置 OAuth 客户端凭证：client_id 与 client_secret 同时更换，旧凭证立即失效。
 app.post('/integrations/:id/client', authRequired, asyncRoute(async (req, res) => {

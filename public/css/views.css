@@ -154,10 +154,13 @@
 .integration-detail-head { min-height: 68px; display: grid; grid-template-columns: 46px minmax(0, 1fr) auto; align-items: center; gap: 10px; }
 .integration-detail-head h2 { margin: 0; font-size: 18px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .integration-detail-head p { margin: 5px 0 0; color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.detail-scopes { margin: 8px 0 24px 56px; }
+.detail-scopes-row { margin: 8px 0 24px 56px; display: flex; align-items: flex-start; gap: 8px; }
+.detail-scopes { margin: 0; flex: 1 1 auto; }
+.detail-scopes-row .text-button { flex: 0 0 auto; }
 .section-heading { display: flex; align-items: center; justify-content: space-between; margin-bottom: 9px; }
 .section-heading h2 { margin: 0; font-size: 16px; }
 .section-heading span { color: var(--muted); font-size: 12px; }
+.section-heading .heading-actions { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; }
 .token-list { overflow: hidden; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); }
 .token-card { min-height: 78px; padding: 10px 4px 10px 12px; display: grid; grid-template-columns: 36px minmax(0, 1fr) 44px; align-items: center; gap: 8px; border-bottom: 1px solid var(--line); }
 .token-card:last-child { border-bottom: 0; }

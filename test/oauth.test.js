@@ -98,6 +98,107 @@ test('未登记的回跳地址被拒绝', async () => {
   assert.equal(context.response.status, 400);
 });
 
+test('创建后可以修改回跳地址', async () => {
+  const integration = await dbModule.get('SELECT id, enabled FROM integrations WHERE client_id = ?', [clientId]);
+  assert.equal(integration.enabled, 1);
+  const extra = 'https://blog.example.com/api/auth/oauth/callback-v2';
+
+  const updated = await api(`/integrations/${integration.id}`, {
+    method: 'PUT',
+    token: loginToken,
+    body: { redirectUris: [REDIRECT_URI, extra] },
+  });
+  assert.equal(updated.response.status, 200);
+  assert.deepEqual(updated.data.redirectUris, [REDIRECT_URI, extra]);
+
+  const row = await dbModule.get('SELECT enabled, redirect_uris FROM integrations WHERE id = ?', [integration.id]);
+  assert.equal(row.enabled, 1);
+  assert.equal(row.redirect_uris, [REDIRECT_URI, extra].join('\n'));
+
+  const accepted = await api(
+    `/oauth/authorize/context?client_id=${encodeURIComponent(clientId)}&redirect_uri=${encodeURIComponent(extra)}&scope=user:read`,
+    { token: loginToken }
+  );
+  assert.equal(accepted.response.status, 200);
+
+  const invalid = await api(`/integrations/${integration.id}`, {
+    method: 'PUT',
+    token: loginToken,
+    body: { redirectUris: ['http://blog.example.com/callback'] },
+  });
+  assert.equal(invalid.response.status, 400);
+  const unchanged = await dbModule.get('SELECT redirect_uris FROM integrations WHERE id = ?', [integration.id]);
+  assert.equal(unchanged.redirect_uris, [REDIRECT_URI, extra].join('\n'));
+
+  const restored = await api(`/integrations/${integration.id}`, {
+    method: 'PUT',
+    token: loginToken,
+    body: { redirectUris: [REDIRECT_URI] },
+  });
+  assert.equal(restored.response.status, 200);
+  assert.deepEqual(restored.data.redirectUris, [REDIRECT_URI]);
+});
+
+test('创建后可以修改应用权限', async () => {
+  const integration = await dbModule.get('SELECT id, scopes FROM integrations WHERE client_id = ?', [clientId]);
+  const originalScopes = ['files:upload', 'files:read', 'links:create', 'user:read'];
+  assert.equal(integration.scopes, originalScopes.join(','));
+
+  const created = await api(`/integrations/${integration.id}/tokens`, {
+    method: 'POST',
+    token: loginToken,
+    body: { name: 'scope-narrow-test', scopes: ['files:read', 'user:read'] },
+  });
+  assert.equal(created.response.status, 200);
+
+  const narrowed = await api(`/integrations/${integration.id}`, {
+    method: 'PUT',
+    token: loginToken,
+    body: { scopes: ['files:read'] },
+  });
+  assert.equal(narrowed.response.status, 200);
+  assert.deepEqual(narrowed.data.scopes, ['files:read']);
+
+  const row = await dbModule.get('SELECT scopes FROM integrations WHERE id = ?', [integration.id]);
+  assert.equal(row.scopes, 'files:read');
+
+  const listed = await api(`/integrations/${integration.id}/tokens`, { token: loginToken });
+  const token = listed.data.tokens.find((item) => item.id === created.data.token.id);
+  assert.equal(token.scopes, 'files:read');
+
+  const denied = await api(
+    `/oauth/authorize/context?client_id=${encodeURIComponent(clientId)}&redirect_uri=${encodeURIComponent(REDIRECT_URI)}&scope=user:read`,
+    { token: loginToken }
+  );
+  assert.equal(denied.response.status, 400);
+
+  const restored = await api(`/integrations/${integration.id}`, {
+    method: 'PUT',
+    token: loginToken,
+    body: { scopes: originalScopes },
+  });
+  assert.equal(restored.response.status, 200);
+  assert.deepEqual(restored.data.scopes, originalScopes);
+
+  const empty = await api(`/integrations/${integration.id}`, {
+    method: 'PUT',
+    token: loginToken,
+    body: { scopes: [] },
+  });
+  assert.equal(empty.response.status, 400);
+
+  const unknown = await api(`/integrations/${integration.id}`, {
+    method: 'PUT',
+    token: loginToken,
+    body: { scopes: ['files:read', 'root:delete'] },
+  });
+  assert.equal(unknown.response.status, 400);
+  const untouched = await dbModule.get('SELECT scopes FROM integrations WHERE id = ?', [integration.id]);
+  assert.equal(untouched.scopes, originalScopes.join(','));
+
+  await api(`/integrations/${integration.id}/tokens/${created.data.token.id}`, { method: 'DELETE', token: loginToken });
+});
+
 test('超出应用权限的 scope 被拒绝', async () => {
   const context = await api(
     `/oauth/authorize/context?client_id=${encodeURIComponent(clientId)}&redirect_uri=${encodeURIComponent(REDIRECT_URI)}&scope=files:delete`,
