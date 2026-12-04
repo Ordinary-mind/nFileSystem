@@ -7,6 +7,8 @@
     "start": "node src/app.js",
     "dev": "nodemon src/app.js",
     "build:docker": "docker build -t n-file-system:latest . && docker save -o n-file-system.tar n-file-system:latest",
+    "build:docker:x86": "docker build --platform linux/amd64 -t n-file-system:latest . && docker save -o n-file-system-amd64.tar n-file-system:latest",
+    "build:docker:arm64": "docker build --platform linux/arm64 -t n-file-system:latest . && docker save -o n-file-system-arm64.tar n-file-system:latest",
     "test": "node --test --test-concurrency=1",
     "storage:check": "node scripts/storage-check.js",
     "check:frontend": "node scripts/check-frontend.cjs",

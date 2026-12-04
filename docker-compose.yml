@@ -1,14 +1,14 @@
 services:
   n-file-system:
     build:
-      context: .
-    image: n-file-system:latest
+      context: ${BUILD_CONTEXT:-.}
+    image: n-file-system:${IMAGE_TAG:-latest}
     container_name: n-file-system
     restart: unless-stopped
     env_file:
       - .env
     ports:
-      - "${PORT:-6001}:${PORT:-6001}"
+      - "127.0.0.1:${PORT:-6001}:${PORT:-6001}"
     volumes:
       - ./data:/app/data
       - ./uploads:/app/uploads
