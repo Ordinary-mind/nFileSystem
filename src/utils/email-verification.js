@@ -101,6 +101,8 @@ async function requestVerificationCode({ email, purpose, ip, deliver }) {
         await tx.run("UPDATE verification_challenges SET status = 'active' WHERE id = ? AND status = 'pending'", [challenge.id]);
       });
     } catch (err) {
+      // 原始 SMTP 错误必须落日志，否则线上只能看到统一的 503，无法定位。
+      console.error('验证码邮件发送失败:', err.code || err.message, err.response || '');
       await transaction((tx) => tx.run("UPDATE verification_challenges SET status = 'failed' WHERE id = ?", [challenge.id]));
       throw new VerificationError(503, '验证码邮件发送失败，请稍后再试', 'MAIL_DELIVERY_FAILED');
     }
