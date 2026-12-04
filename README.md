@@ -38,7 +38,7 @@ cp .env.example .env
 npm start
 ```
 
-默认地址为 `http://localhost:6001`。开发模式使用 `npm run dev`。
+默认地址为 `http://127.0.0.1:6001`。开发模式使用 `npm run dev`。
 
 注册采用邀请码制：首次部署时系统还没有用户，可直接注册首个账号；此后注册必须填写邀请码。已登录用户在「我的 - 邀请码」中生成邀请码（一次性，可选 7/30 天有效期）发给朋友，朋友在注册页先验证邀请码，再进入邮箱注册流程。无需再修改环境变量或重启服务。
 
@@ -80,32 +80,135 @@ npm start
 
 ## Docker
 
-本地构建 Docker 镜像并导出为 tar 包：
+按目标服务器的 CPU 架构选择打包命令：
 
 ```bash
-npm run build:docker
+npm run build:docker:x86     # linux/amd64
+npm run build:docker:arm64   # linux/arm64
 ```
 
-该命令会生成 `n-file-system.tar`，镜像标签为 `n-file-system:latest`。将 tar 包、`docker-compose.yml`、`.env`（由 `.env.example` 复制并填写）以及需要持久化的 `data/`、`uploads/` 目录传到服务端，例如：
+两条命令都会构建 `n-file-system:latest` 并导出对应架构的 tar 包：
+
+```text
+npm run build:docker:x86   -> n-file-system-amd64.tar
+npm run build:docker:arm64 -> n-file-system-arm64.tar
+```
+
+镜像标签不含架构后缀，服务端配置不用改。构建机与服务器同架构（或直接在目标服务器上构建）时仍可用原生打包：
 
 ```bash
-scp n-file-system.tar docker-compose.yml .env user@server:/opt/n-file-system/
+npm run build:docker         # n-file-system.tar
+```
+
+交叉构建依赖 QEMU：Docker Desktop 已内置；Linux 构建机需先执行
+`docker run --privileged --rm tonistiigi/binfmt --install arm64`。
+
+将对应架构的 tar 包、`docker-compose.yml`、`.env`（由 `.env.example` 复制并填写）以及需要持久化的 `data/`、`uploads/` 目录传到服务端，例如：
+
+```bash
+scp n-file-system-arm64.tar docker-compose.yml .env user@server:/opt/docker/n-file-system/
 ```
 
 在服务端加载镜像并启动服务：
 
 ```bash
-cd /opt/n-file-system
-docker load -i n-file-system.tar
+cd /opt/docker/n-file-system
+docker load -i n-file-system-arm64.tar   # x86 服务器换成 -amd64.tar
 docker compose up -d
 docker compose ps
 ```
 
-服务端使用已经加载的 `n-file-system:latest` 镜像，不需要再次构建。更新版本时，在构建机重新执行 `npm run build:docker`，替换服务端 tar 包后再次执行 `docker load -i n-file-system.tar` 和 `docker compose up -d`。首次部署前请确认服务端 Docker Compose 可用，并确保服务端与构建机使用兼容的 CPU 架构。
+服务端使用已经加载的 `n-file-system:latest` 镜像，不需要再次构建。更新版本时，在构建机重新执行对应架构的打包命令，替换服务端 tar 包后再次执行 `docker load` 和 `docker compose up -d`。
+
+Compose 只把端口发布到宿主机回环地址 `127.0.0.1:${PORT:-6001}`，公网访问需要在本机用反向代理（如 Nginx）转发到该地址。镜像架构必须与服务器一致，否则容器会因 `exec format error` 启动后立即退出，表现为 `unhealthy`。
 
 用于正式部署的 `.env` 应设置 `NODE_ENV=production` 并配置可用的 SMTP；`.env.example` 中的 `development` 会通过 Compose 的 `env_file` 覆盖镜像内的生产环境设置。
 
 镜像通过入口脚本初始化 `/app/data` 和 `/app/uploads` 的权限，然后以 `node` 用户运行。两个目录必须同时持久化。
+
+## CI/CD（Woodpecker）
+
+push 到 `main` 会自动执行 `.woodpecker.yaml`，PR 不触发、也拿不到部署 Secret：
+
+1. `verify`：`node:24-bookworm` 中执行 `npm ci` → `npm run check` → `npm test`
+2. `deploy`：把源码打包经 SSH 传到服务器，在 `/opt/docker/n-file-system` 用 `docker compose build` 构建 `n-file-system:<commit SHA>`，重建容器并等待健康检查；构建或健康检查失败会切回上一镜像
+
+流水线不挂 Docker Socket、不使用 privileged、不挂宿主机目录，因此仓库不需要开启 trusted 模式。
+
+仓库级 Secrets（事件只勾 `push`）：
+
+| 名称 | 内容 |
+|------|------|
+| `deploy_ssh_key` | CI 专用私钥全文 |
+| `deploy_host` | 服务器私网 IP（CI 容器访问宿主机用，不是你本地登录的地址） |
+| `deploy_known_hosts` | 服务器主机公钥，在服务器上 `ssh-keyscan -H <私网IP>` 的输出 |
+
+首次初始化（步骤标注了在哪台机器执行）：
+
+> 本地命令里的 `-i ~/.ssh/<你的私钥>` 换成你平时登录服务器的私钥；不指定时 ssh 只会尝试默认的 `~/.ssh/id_*`。scp 的端口参数是大写 `-P`，ssh 是小写 `-p`。
+
+1. **服务器**：确认 `ubuntu` 在 docker 组，且对 `/opt/docker/n-file-system` 有写权限
+2. **本地（仓库根目录）**：把 `deploy/entry.sh` 放到服务器的 `/opt/docker/n-file-system/entry.sh`，属主 ubuntu、权限 `700`。
+   目标地址用你平时登录服务器的公网 IP 或域名（不是私网 IP）：
+
+   ```bash
+   scp -i ~/.ssh/<你的私钥> deploy/entry.sh ubuntu@<服务器地址>:/tmp/entry.sh
+   ssh -i ~/.ssh/<你的私钥> ubuntu@<服务器地址> \
+     'sudo install -o ubuntu -g ubuntu -m 700 /tmp/entry.sh /opt/docker/n-file-system/entry.sh'
+   ```
+
+   若 `/opt/docker/n-file-system` 属主就是 ubuntu，可去掉 `sudo`；sudo 需要输密码时给 ssh 加 `-t`。
+3. **本地**：生成 CI 专用密钥（私钥填进 Woodpecker Secret，公钥给服务器）：
+
+   ```bash
+   ssh-keygen -t ed25519 -N '' -C woodpecker-nfs -f ~/.ssh/woodpecker-nfs
+   ```
+
+4. **本地**：把公钥追加到服务器 ubuntu 的 `authorized_keys`，并加上 `command=` 限制。
+   `authorized_keys` 里一行就是一把钥匙，**必须是一整行**（下面的命令会自动拼成一行），
+   这里同样用你平时登录服务器的地址：
+
+   ```bash
+   KEYLINE="command=\"/opt/docker/n-file-system/entry.sh\",no-agent-forwarding,no-port-forwarding,no-pty,no-user-rc,no-X11-forwarding $(cat ~/.ssh/woodpecker-nfs.pub)"
+   printf '%s\n' "$KEYLINE" | ssh -i ~/.ssh/<你的私钥> ubuntu@<服务器地址> \
+     'mkdir -p ~/.ssh && chmod 700 ~/.ssh && cat >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys'
+   ```
+
+   验证限制是否生效：预期输出 `forbidden` 且退出码为 2，说明密钥可用但只能走部署入口。
+
+   ```bash
+   ssh -i ~/.ssh/woodpecker-nfs ubuntu@<服务器地址> true
+   ```
+
+5. **服务器**：取主网卡私网 IP 并采集主机公钥，整段输出填入 `deploy_known_hosts`
+
+   ```bash
+   hostname -I | awk '{print $1}'      # 主网卡私网 IP，例如 10.0.0.12
+   ssh-keyscan -H <上面的IP>           # 输出多行是正常的，每行一种密钥类型
+   ss -lntp | grep ':22'               # 应为 0.0.0.0:22 或 *:22，不能只有 127.0.0.1:22
+   ```
+
+服务器目录约定：
+
+```text
+/opt/docker/n-file-system/
+  .env                # 手工维护，CI 不覆盖
+  data/ uploads/      # 持久化数据，CI 不触碰
+  docker-compose.yml  # 每次由 app/ 内的版本覆盖
+  app/                # CI 每次整体替换的源码与构建上下文
+  app.prev/           # 上一次源码，便于排查
+  entry.sh            # 受限 SSH 入口
+  .release-tag        # 当前已上线的 commit SHA
+```
+
+手工回滚：
+
+```bash
+cd /opt/docker/n-file-system
+IMAGE_TAG=<上一版本 SHA> docker compose up -d
+```
+
+CI 只构建 ARM64 镜像；AMD64 环境继续用 `npm run build:docker:x86` 手动发布。
 
 ## SHA-256 存储模型
 

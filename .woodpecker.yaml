@@ -1,0 +1,35 @@
+steps:
+  - name: verify
+    image: node:24-bookworm
+    when:
+      - event: push
+        branch: main
+    commands:
+      - npm ci --no-audit --no-fund
+      - npm run check
+      - npm test
+
+  - name: deploy
+    image: alpine:3.20
+    depends_on: [verify]
+    when:
+      - event: push
+        branch: main
+    environment:
+      DEPLOY_HOST:
+        from_secret: deploy_host
+      DEPLOY_KEY:
+        from_secret: deploy_ssh_key
+      DEPLOY_KNOWN_HOSTS:
+        from_secret: deploy_known_hosts
+    commands:
+      - apk add --no-cache openssh-client tar gzip
+      - mkdir -p "$HOME/.ssh" && chmod 700 "$HOME/.ssh"
+      - printf '%s\n' "$DEPLOY_KEY" > "$HOME/.ssh/id_ed25519" && chmod 600 "$HOME/.ssh/id_ed25519"
+      - printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
+      - >-
+        tar czf - --exclude=./.git --exclude=./node_modules --exclude=./data
+        --exclude=./uploads --exclude=./.env --exclude='./*.tar' .
+        | ssh -i "$HOME/.ssh/id_ed25519" -o IdentitiesOnly=yes
+        -o UserKnownHostsFile="$HOME/.ssh/known_hosts" -o StrictHostKeyChecking=yes
+        "ubuntu@$DEPLOY_HOST" "deploy $CI_COMMIT_SHA"
