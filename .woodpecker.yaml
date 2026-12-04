@@ -5,7 +5,9 @@ steps:
       - event: push
         branch: main
     commands:
-      - npm ci --no-audit --no-fund
+      # sqlite3 的预编译二进制要求 glibc 2.38，而 bookworm 只有 2.36；
+      # 改为源码编译（镜像自带 python3/make/g++），避免加载预编译二进制失败
+      - npm_config_build_from_source=true npm_config_nodedir=/usr/local npm ci --no-audit --no-fund
       - npm run check
       - npm test
 

@@ -130,7 +130,7 @@ Compose 只把端口发布到宿主机回环地址 `127.0.0.1:${PORT:-6001}`，�
 
 push 到 `main` 会自动执行 `.woodpecker.yaml`，PR 不触发、也拿不到部署 Secret：
 
-1. `verify`：`node:24-bookworm` 中执行 `npm ci` → `npm run check` → `npm test`
+1. `verify`：`node:24-bookworm` 中执行 `npm ci` → `npm run check` → `npm test`（sqlite3 在 CI 内源码编译，避免预编译二进制依赖更高版本 glibc）
 2. `deploy`：把源码打包经 SSH 传到服务器，在 `/opt/docker/n-file-system` 用 `docker compose build` 构建 `n-file-system:<commit SHA>`，重建容器并等待健康检查；构建或健康检查失败会切回上一镜像
 
 流水线不挂 Docker Socket、不使用 privileged、不挂宿主机目录，因此仓库不需要开启 trusted 模式。
